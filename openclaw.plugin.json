@@ -2,7 +2,7 @@
   "id": "model-router",
   "name": "Model Router",
   "description": "Classify each turn with a small local model and route it to the best specialist model, narrowing the tool surface per category.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "categories": ["models"],
   "configSchema": {
     "type": "object",
@@ -48,6 +48,12 @@
                   "promptText": {
                     "type": "string",
                     "description": "Optional AGENTS.md-style instructions appended to the system prompt for turns routed to this category. Either inline text or a file:// URL whose contents are loaded once at plugin initialization (http(s) URLs are not supported)."
+                  },
+                  "allowFrom": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Optional origin gate: flat list of allowed source patterns. Entries are ORed. A bare channel name (telegram, discord) matches the message provider; a digits-only entry matches the channel-scoped sender ID exactly; anything else (contains : or *) is a session-key wildcard pattern where * matches any run and no * means exact match. Denied turns fall back to the agent's defaultCategory. Absent = always allowed.",
+                    "items": { "type": "string", "minLength": 1 }
                   }
                 },
                 "required": ["model"]
