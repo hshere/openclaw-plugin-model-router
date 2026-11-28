@@ -197,8 +197,8 @@ devices — while everyone else quietly gets the safe default category.
   "model": "ollama/qwen3.8:27b",
   "toolsAllow": ["exec", "read", "write", "message"],
   "allowFrom": [
-    "8424471649",        // my Telegram account (digits -> sender ID)
-    "225468485583692800" // my Discord account (digits -> sender ID)
+    "123456789",         // my Telegram account (digits -> sender ID)
+    "222468485583692800" // my Discord account (digits -> sender ID)
   ]
 }
 ```
@@ -210,9 +210,9 @@ Anyone else who triggers a `complex` classification is served the
 
 ```json5
 "allowFrom": [
-  "*hms*",              // any session key containing "hms" (terminal, lab box)
-  "*avatar-stage*",     // the macOS avatar app's sessions
-  "*stackchan",         // the ESP32 assistant (key ends in :stackchan)
+  "*lab*",              // any session key containing "lab" (terminal, workstation)
+  "*avatar-app*",       // the desktop avatar app's sessions
+  "*deskbot",           // the desk robot (key ends in :deskbot)
   "agent:minerva:desk-01" // one exact session, no wildcards
 ]
 ```
@@ -223,7 +223,7 @@ Anyone else who triggers a `complex` classification is served the
 "allowFrom": [
   "telegram",           // all Telegram turns (pair with channel-level allowFrom
                         // so only trusted accounts can reach the bot at all)
-  "123456789012345678"  // plus one specific Discord user
+  "333468485583692800"  // plus one specific Discord user
 ]
 ```
 
