@@ -171,6 +171,83 @@ chat model.
   the agent system prompt (cache-friendly static guidance). It applies to the
   resolved category, including the `defaultCategory` fallback.
 
+### Origin gating (`allowFrom`)
+
+Any category can carry an optional `allowFrom`: a flat list of allowed source
+patterns. When present, the category is only used for turns whose host-stamped
+context matches at least one entry; denied turns fall back to the agent's
+`defaultCategory` (no exec, cheaper model). Absent = always allowed.
+
+Typical use: a `complex` category with `exec` in `toolsAllow` that should only
+run for the owner — from their phone, their Discord account, or their own
+devices — while everyone else quietly gets the safe default category.
+
+**Entry grammar** (entries are ORed; shape decides the type):
+
+| Shape | Type | Matches | Spoofable? |
+|---|---|---|---|
+| Bare name (letters, no `:`/`*`) | channel | `ctx.channel` (`telegram`, `discord`, `webchat`) | No — host-stamped |
+| Digits only | sender ID | `ctx.senderId` exactly (Discord snowflake, Telegram user ID) | No — host-stamped |
+| Contains `:` or `*` | session pattern | `ctx.sessionKey` vs wildcard pattern (`*` = any run; no `*` = exact) | Convention only — don't let untrusted parties name sessions |
+
+**Example 1 — owner-only power category:**
+
+```json5
+"complex": {
+  "model": "ollama/qwen3.8:27b",
+  "toolsAllow": ["exec", "read", "write", "message"],
+  "allowFrom": [
+    "8424471649",        // my Telegram account (digits -> sender ID)
+    "225468485583692800" // my Discord account (digits -> sender ID)
+  ]
+}
+```
+
+Anyone else who triggers a `complex` classification is served the
+`defaultCategory` instead: different model, no `exec`, no promptText.
+
+**Example 2 — trusted devices by session key:**
+
+```json5
+"allowFrom": [
+  "*hms*",              // any session key containing "hms" (terminal, lab box)
+  "*avatar-stage*",     // the macOS avatar app's sessions
+  "*stackchan",         // the ESP32 assistant (key ends in :stackchan)
+  "agent:minerva:desk-01" // one exact session, no wildcards
+]
+```
+
+**Example 3 — whole channel plus specific users:**
+
+```json5
+"allowFrom": [
+  "telegram",           // all Telegram turns (pair with channel-level allowFrom
+                        // so only trusted accounts can reach the bot at all)
+  "123456789012345678"  // plus one specific Discord user
+]
+```
+
+**Semantics & gotchas:**
+
+- The gate is evaluated once per run (shared classification cache) and applied
+  in both `before_model_resolve` (model) and `before_prompt_build`
+  (toolsAllow/promptText), so a denied turn gets neither the category's model
+  nor its tools.
+- A malformed `allowFrom` is reported at startup and ignored (category stays
+  ungated) — check gateway logs after editing.
+- A digits-only channel name would misparse as a sender ID (no shipped
+  provider has one). A session pattern without `:` or `*` (e.g. `"minerva"`)
+  parses as a channel name and will never match — always write session
+  patterns as full keys or with wildcards.
+- There is no combined "channel AND user" entry; a sender-ID entry matches
+  that sender on any channel. In practice sender IDs are channel-unique.
+- Each decision logs one line: `model-router allowFrom gate ... allowed|denied`
+  with the channel/sender/session fields the turn presented — use it to
+  discover what an unfamiliar device looks like, then pin a rule for it.
+- Changing `allowFrom`'s **shape** (e.g. from an older object form to the
+  flat array) is a schema change: plugin reload cannot bridge it, restart the
+  gateway.
+
 ### Deferred tools (web search, etc.)
 
 On hosts where a capability is exposed as a **deferred** tool — discovered with

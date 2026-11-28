@@ -54,9 +54,91 @@ type CategoryConfig = {
    * for turns routed to this category.
    */
   promptText?: string;
+  /** Optional origin gate; absent = category always allowed. */
+  allowFrom?: AllowFromEntry[];
 };
 
 type CategoryEntry = Record<string, unknown>;
+
+/**
+ * Optional per-category origin gate (`allowFrom`): a flat list of allowed
+ * source patterns. When present, the category is only used for turns whose
+ * host-stamped context matches at least one entry; denied turns fall back to
+ * the agent's defaultCategory. Absent `allowFrom` = always allowed.
+ *
+ * Entry syntax (ORed):
+ *  - "telegram" / "discord" — matches ctx.channel (a bare channel name).
+ *  - "8424471649" / "225468485583692800" — matches ctx.senderId exactly
+ *    (a digits-only entry).
+ *  - "*hms*" / "agent:minerva:avatar-stage-e066" — anything else is a
+ *    session-key pattern: `*` matches any run of characters; no `*` means
+ *    exact match.
+ *  - Entries containing ":" are session patterns (session keys contain ":",
+ *    channel names do not).
+ */
+type AllowFromEntry =
+  | { kind: "channel"; value: string }
+  | { kind: "senderId"; value: string }
+  | { kind: "session"; pattern: RegExp };
+
+/** Compile a wildcard session pattern (`*` = any run) into an anchored regex. */
+function compileSessionPattern(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, (ch) =>
+    ch === "*" ? ".*" : `\\${ch}`,
+  );
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+/** Normalize a configured allowFrom list; returns undefined when absent/unusable. */
+function normalizeAllowFrom(
+  raw: unknown,
+  label: string,
+  onProblem?: (message: string) => void,
+): AllowFromEntry[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const report = onProblem ?? (() => {});
+  const fail = (message: string): undefined => {
+    report(`${label}: allowFrom ${message}; the gate is ignored (category always allowed)`);
+    return undefined;
+  };
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return fail("must be a non-empty array of source patterns");
+  }
+  const entries: AllowFromEntry[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      return fail("every entry must be a non-empty string");
+    }
+    const value = item.trim();
+    if (/^\d+$/.test(value)) {
+      entries.push({ kind: "senderId", value });
+    } else if (!value.includes(":") && !value.includes("*")) {
+      entries.push({ kind: "channel", value: value.toLowerCase() });
+    } else {
+      entries.push({ kind: "session", pattern: compileSessionPattern(value) });
+    }
+  }
+  return entries;
+}
+
+/** Evaluate the gate. Returns true when the turn may use the category. */
+function allowFromMatches(
+  allowFrom: AllowFromEntry[],
+  ctx: { channel?: string; senderId?: string; sessionKey?: string },
+): boolean {
+  return allowFrom.some((entry) => {
+    switch (entry.kind) {
+      case "channel":
+        return (ctx.channel ?? "").toLowerCase() === entry.value;
+      case "senderId":
+        return ctx.senderId === entry.value;
+      case "session": {
+        const key = ctx.sessionKey ?? "";
+        return key.length > 0 && entry.pattern.test(key);
+      }
+    }
+  });
+}
 
 /** Per-agent routing section under config.agents.<agentId>. */
 type AgentSection = {
@@ -230,6 +312,11 @@ function normalizeAgentSection(
       typeof rawPromptText === "string"
         ? resolvePromptText(rawPromptText, `agent "${agentId}" category "${name}"`, onProblem ?? (() => {}))
         : undefined;
+    const allowFrom = normalizeAllowFrom(
+      (entry as CategoryEntry).allowFrom,
+      `agent "${agentId}" category "${name}"`,
+      onProblem,
+    );
     categories[name.toLowerCase()] = {
       name,
       model,
@@ -238,6 +325,7 @@ function normalizeAgentSection(
         ? { toolsAllow }
         : {}),
       ...(promptText !== undefined ? { promptText } : {}),
+      ...(allowFrom !== undefined ? { allowFrom } : {}),
     };
   }
 
@@ -452,6 +540,8 @@ export default definePluginEntry({
       agentId?: string;
       runId?: string;
       sessionKey?: string;
+      channel?: string;
+      senderId?: string;
     };
 
     function contextLabel(ctx: RoutingContext): string {
@@ -572,6 +662,42 @@ export default definePluginEntry({
       return agentId ? (routingByAgent.get(agentId) ?? null) : null;
     }
 
+    // Resolve the effective category for a turn: classify, then apply the
+    // category's allowFrom gate. Denied turns fall to the agent's
+    // defaultCategory.
+    async function resolveDecision(
+      prompt: string,
+      ctx: RoutingContext & { channel?: string; senderId?: string },
+      routing: AgentRouting,
+    ): Promise<{ category: string; decision: CategoryConfig } | null> {
+      const rawCategory = await resolveCategory(prompt, ctx, routing);
+      let category = rawCategory;
+      let decision = routing.categories[category] ?? routing.categories[routing.defaultCategory];
+      if (!decision) return null;
+      if (decision.allowFrom) {
+        const allowed = allowFromMatches(decision.allowFrom, ctx);
+        if (!allowed) {
+          const fallback = routing.categories[routing.defaultCategory];
+          if (fallback) {
+            logger.info(
+              `model-router allowFrom gate ${contextLabel(ctx)} category=${category} denied -> ${fallback.name} channel=${ctx.channel ?? "none"} sender=${ctx.senderId ?? "none"} session=${ctx.sessionKey ?? "none"}`,
+            );
+            category = fallback.name.toLowerCase();
+            decision = fallback;
+          } else {
+            logger.warn(
+              `model-router allowFrom gate ${contextLabel(ctx)} category=${category} denied but defaultCategory is unusable; keeping category (fail-open)`,
+            );
+          }
+        } else if (debug) {
+          logger.info(
+            `model-router allowFrom gate ${contextLabel(ctx)} category=${category} allowed channel=${ctx.channel ?? "none"} sender=${ctx.senderId ?? "none"} session=${ctx.sessionKey ?? "none"}`,
+          );
+        }
+      }
+      return { category, decision };
+    }
+
     // 1. Route the model.
     api.on(
       "before_model_resolve",
@@ -582,8 +708,9 @@ export default definePluginEntry({
         const prompt = (event as { prompt?: string }).prompt ?? "";
         if (!prompt) return;
         try {
-          const category = await resolveCategory(prompt, ctx, routing);
-          const decision = routing.categories[category] ?? routing.categories[routing.defaultCategory];
+          const resolved = await resolveDecision(prompt, ctx, routing);
+          const decision = resolved?.decision;
+          const category = resolved?.category ?? "unknown";
           if (!decision?.model) return;
           logger.info(
             `model-router diagnostic route ${contextLabel(ctx)} category=${category} model=${decision.model} provider=${decision.provider ?? "default"}`,
@@ -624,8 +751,9 @@ export default definePluginEntry({
         const prompt = (event as { prompt?: string }).prompt ?? "";
         if (!prompt) return;
         try {
-          const category = await resolveCategory(prompt, ctx, routing);
-          const decision = routing.categories[category] ?? routing.categories[routing.defaultCategory];
+          const resolved = await resolveDecision(prompt, ctx, routing);
+          const decision = resolved?.decision;
+          const category = resolved?.category ?? "unknown";
           if (!decision) return;
           const result: { toolsAllow?: string[]; appendSystemContext?: string } = {};
           if (decision.toolsAllow) result.toolsAllow = decision.toolsAllow;
